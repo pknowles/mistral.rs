@@ -248,36 +248,75 @@ fn qwen_xml_args_rule(tool_idx: usize, tool: &Tool, rules: &mut Vec<String>) -> 
                 .collect::<std::collections::BTreeSet<_>>()
         })
         .unwrap_or_default();
+    let strict = tool.function.strict == Some(true);
 
     let mut required_pairs = Vec::new();
     let mut optional_pairs = Vec::new();
     let mut property_names = properties.keys().cloned().collect::<Vec<_>>();
-    property_names.sort();
+    if !strict {
+        property_names.sort();
+    }
 
     for (prop_idx, name) in property_names.iter().enumerate() {
         let pair = format!("qwen_xml_arg_{tool_idx}_{prop_idx}");
         let opener = lark_string(&format!("<parameter={name}>"));
+        let value = if strict {
+            qwen_xml_typed_value(&properties[name])
+        } else {
+            "xml_param_value".to_string()
+        };
         rules.push(format!(
-            "{pair}: {opener} \"\\n\"? xml_param_value \"</parameter>\" \"\\n\"?"
+            "{pair}: {opener} \"\\n\"? {value} \"</parameter>\" \"\\n\"?"
         ));
         if required.contains(name.as_str()) {
             required_pairs.push(pair);
+        } else if strict {
+            required_pairs.push(format!("{pair}?"));
         } else {
             optional_pairs.push(pair);
         }
     }
 
-    // Qwen does not always emit parameters in schema order, so accept any order (llama.cpp permutes too)
-    let mut parts = required_pairs;
-    parts.extend(optional_pairs);
-
-    if parts.is_empty() {
+    if required_pairs.is_empty() && optional_pairs.is_empty() {
         rules.push(format!("{args_rule}:"));
+    } else if strict {
+        // Strict: each parameter at most once, required ones always, in the schema order the template renders
+        rules.push(format!("{args_rule}: {}", required_pairs.join(" ")));
     } else {
+        // Qwen does not always emit parameters in schema order, so accept any order (llama.cpp permutes too)
+        let mut parts = required_pairs;
+        parts.extend(optional_pairs);
         rules.push(format!("{args_rule}: ({})*", parts.join(" | ")));
     }
 
     args_rule
+}
+
+// Free text for strings and untyped values, the listed words for a string enum, otherwise JSON matching the schema
+fn qwen_xml_typed_value(schema: &Value) -> String {
+    if let Some(Value::Array(values)) = schema.get("enum") {
+        if !values.is_empty() && values.iter().all(Value::is_string) {
+            let words = values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(lark_string)
+                .collect::<Vec<_>>();
+            return format!("({}) \"\\n\"?", words.join(" | "));
+        }
+    }
+    let structured = ["properties", "items", "anyOf", "oneOf", "allOf", "$ref"]
+        .iter()
+        .any(|key| schema.get(key).is_some());
+    let free_text = match schema.get("type") {
+        Some(Value::String(kind)) => kind == "string",
+        Some(Value::Array(kinds)) => kinds.iter().any(|kind| kind == "string"),
+        _ => !structured,
+    };
+    if free_text {
+        "xml_param_value".to_string()
+    } else {
+        format!("%json {schema} \"\\n\"?")
+    }
 }
 
 fn qwen_xml_generic_rules(tools: &[Tool]) -> &'static str {
@@ -564,5 +603,68 @@ print(1 < 2)
         let lark = grammar.grammars[0].lark_grammar.as_ref().unwrap();
         assert!(lark.contains("qwen_xml_args_0: qwen_xml_generic_params"));
         assert!(lark.contains("qwen_xml_generic_params:"));
+    }
+
+    #[test]
+    fn strict_qwen_xml_grammar_requires_each_parameter_once_with_a_typed_value() {
+        let parameters: HashMap<String, Value> = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "action_id": { "type": "integer" },
+                "save": {
+                    "type": "object",
+                    "properties": { "attribute": { "type": "string", "enum": ["str", "dex"] } },
+                    "required": ["attribute"]
+                },
+                "seconds": { "type": "integer" },
+                "speed": { "type": "string", "enum": ["Normal", "Fast"] }
+            },
+            "required": ["action_id", "seconds"]
+        }))
+        .unwrap();
+        let tool = crate::Tool {
+            tp: ToolType::Function,
+            function: Function {
+                name: "approve".to_string(),
+                description: None,
+                parameters: Some(parameters),
+                strict: Some(true),
+            },
+        };
+        let grammar = QwenParser.required_tool_call_grammar(&[tool]);
+        let trie = wrapper_token_trie();
+        let env: toktrie::TokEnv = Arc::new(GreedyTokenizerEnv { trie: trie.clone() });
+        let factory = llguidance::ParserFactory::new_simple(&env).unwrap();
+        let accepts = |args: &str| {
+            let text = format!("<tool_call>\n<function=approve>\n{args}</function>\n</tool_call>");
+            let tokens = trie.greedy_tokenize(text.as_bytes());
+            let mut matcher =
+                llguidance::Matcher::new(Ok(factory.create_parser(grammar.clone()).unwrap()));
+            matcher.validate_tokens(&tokens).unwrap() == tokens.len()
+                && matcher.consume_tokens(&tokens).is_ok()
+                && matcher.is_accepting().unwrap()
+        };
+        let id = "<parameter=action_id>\n3\n</parameter>\n";
+        let seconds = "<parameter=seconds>\n10\n</parameter>\n";
+        let save = "<parameter=save>\n{\"attribute\": \"dex\"}\n</parameter>\n";
+
+        assert!(accepts(&format!("{id}{seconds}")));
+        assert!(accepts(&format!(
+            "{id}{save}{seconds}<parameter=speed>\nFast\n</parameter>\n"
+        )));
+        assert!(!accepts(id), "a required parameter is missing");
+        assert!(
+            !accepts(&format!("{id}{id}{seconds}")),
+            "a parameter repeats"
+        );
+        assert!(!accepts(&format!(
+            "{id}<parameter=save>\ndex\n</parameter>\n{seconds}"
+        )));
+        assert!(!accepts(&format!(
+            "{id}<parameter=seconds>\nten\n</parameter>\n"
+        )));
+        assert!(!accepts(&format!(
+            "{id}{seconds}<parameter=speed>\nSlow\n</parameter>\n"
+        )));
     }
 }
