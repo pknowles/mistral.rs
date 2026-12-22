@@ -67,9 +67,9 @@ fn activate_required_tool_call_grammar(
     factory: Option<&Arc<llguidance::ParserFactory>>,
     max_model_len: usize,
     force_now: bool,
-) {
+) -> Result<()> {
     if !matches!(seq.recognizer, SequenceRecognizer::None) {
-        return;
+        return Ok(());
     }
     let generated = seq.generated_len();
     let max_generation_len = seq.max_generation_len(max_model_len);
@@ -79,30 +79,27 @@ fn activate_required_tool_call_grammar(
         state.maybe_force_required_grammar(remaining, max_generation_len, force_now)
     });
     let Some(mut grm) = grm else {
-        return;
+        return Ok(());
     };
-    let Some(factory) = factory else {
-        tracing::warn!("Cannot force required tool call: llguidance is unavailable");
-        return;
-    };
+    // Unconstrained tool calls are not a fallback: fail the request instead
+    let factory = factory.ok_or_else(|| {
+        candle_core::Error::msg("cannot force required tool call: llguidance is unavailable")
+    })?;
     crate::tools::specialize_required_tool_call_grammar(&mut grm, factory.tok_env().tok_trie());
-    match crate::pipeline::llg::constraint_from_llg_grammar(factory, grm) {
-        Ok(matcher) => {
-            seq.recognizer = SequenceRecognizer::Llguidance(Box::new(matcher));
-            if let Some(state) = seq.tool_call_state.as_mut() {
-                state.mark_grammar_active(true);
-            }
-            tracing::info!(
-                generated_tokens = generated,
-                remaining_tokens = remaining,
-                deadline_tokens,
-                "Forcing required tool call"
-            );
-        }
-        Err(e) => {
-            tracing::warn!("Failed to force required tool call grammar: {e}");
-        }
+    let matcher = crate::pipeline::llg::constraint_from_llg_grammar(factory, grm).map_err(|e| {
+        candle_core::Error::msg(format!("failed to build required tool call grammar: {e}"))
+    })?;
+    seq.recognizer = SequenceRecognizer::Llguidance(Box::new(matcher));
+    if let Some(state) = seq.tool_call_state.as_mut() {
+        state.mark_grammar_active(true);
     }
+    tracing::info!(
+        generated_tokens = generated,
+        remaining_tokens = remaining,
+        deadline_tokens,
+        "Forcing required tool call"
+    );
+    Ok(())
 }
 
 fn append_hidden_stop(mut text: Option<String>, hidden_stop: Option<&str>) -> Option<String> {
@@ -256,22 +253,18 @@ pub(crate) async fn finish_or_add_toks_to_seq(
             .and_then(|state| state.maybe_activate_continuation_grammar(text.as_deref()));
 
         if let Some(grm) = grm {
-            if let Some(ref factory) = metadata.llg_factory {
-                match crate::pipeline::llg::constraint_from_llg_grammar(factory, grm) {
-                    Ok(matcher) => {
-                        tracing::debug!("Activated tool call grammar");
-                        seq.recognizer = SequenceRecognizer::Llguidance(Box::new(matcher));
-                        if let Some(state) = seq.tool_call_state.as_mut() {
-                            state.mark_grammar_active(false);
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "Failed to build tool call grammar: {e}. \
-                             Continuing without constraint."
-                        );
-                    }
-                }
+            // Unconstrained tool calls are not a fallback: fail the request instead
+            let factory = metadata.llg_factory.as_ref().ok_or_else(|| {
+                candle_core::Error::msg("cannot constrain tool call: llguidance is unavailable")
+            })?;
+            let matcher =
+                crate::pipeline::llg::constraint_from_llg_grammar(factory, grm).map_err(|e| {
+                    candle_core::Error::msg(format!("failed to build tool call grammar: {e}"))
+                })?;
+            tracing::debug!("Activated tool call grammar");
+            seq.recognizer = SequenceRecognizer::Llguidance(Box::new(matcher));
+            if let Some(state) = seq.tool_call_state.as_mut() {
+                state.mark_grammar_active(false);
             }
         }
     }
@@ -1397,7 +1390,7 @@ pub async fn sample_sequence(
     sample_speculative: bool,
     multiple_sequences: bool,
 ) -> Result<Logprobs> {
-    activate_required_tool_call_grammar(seq, llg_factory.as_ref(), max_model_len, false);
+    activate_required_tool_call_grammar(seq, llg_factory.as_ref(), max_model_len, false)?;
     let rng = seq.sampling_rng(&rng);
 
     let logits = logits.squeeze(0)?.squeeze(0)?.to_dtype(DType::F32)?;
@@ -1436,7 +1429,7 @@ pub async fn sample_sequence(
         state.is_stop_token_blocked(first_lobprobs_response.token, eos_tok, seq.stop_tokens())
     });
     if stop_token_requires_tool {
-        activate_required_tool_call_grammar(seq, llg_factory.as_ref(), max_model_len, true);
+        activate_required_tool_call_grammar(seq, llg_factory.as_ref(), max_model_len, true)?;
     }
 
     let bias_if_not_allowed = match &mut seq.recognizer {
