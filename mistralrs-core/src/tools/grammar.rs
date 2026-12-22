@@ -11,6 +11,57 @@ use serde_json::{json, Value};
 
 use crate::Tool;
 
+const LOCAL_DEFS_PREFIX: &str = "#/$defs/";
+
+/// Replaces `#/$defs/NAME` refs with their definitions so the schema stays valid when embedded; recursive refs stay
+pub(crate) fn inline_local_refs(schema: &Value, defs: Option<&Value>) -> Value {
+    fn inline(schema: &Value, defs: &Value, expanding: &mut Vec<String>) -> Value {
+        match schema {
+            Value::Object(object) => {
+                let name = object
+                    .get("$ref")
+                    .and_then(Value::as_str)
+                    .and_then(|reference| reference.strip_prefix(LOCAL_DEFS_PREFIX));
+                if let Some((name, Value::Object(definition))) =
+                    name.and_then(|name| Some((name, defs.get(name)?)))
+                {
+                    if !expanding.iter().any(|open| open == name) {
+                        expanding.push(name.to_string());
+                        let mut merged = definition.clone();
+                        merged.extend(
+                            object
+                                .iter()
+                                .filter(|(key, _)| *key != "$ref")
+                                .map(|(k, v)| (k.clone(), v.clone())),
+                        );
+                        let inlined = inline(&Value::Object(merged), defs, expanding);
+                        expanding.pop();
+                        return inlined;
+                    }
+                }
+                Value::Object(
+                    object
+                        .iter()
+                        .filter(|(key, _)| *key != "$defs")
+                        .map(|(key, value)| (key.clone(), inline(value, defs, expanding)))
+                        .collect(),
+                )
+            }
+            Value::Array(values) => Value::Array(
+                values
+                    .iter()
+                    .map(|value| inline(value, defs, expanding))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+    match defs {
+        Some(defs) => inline(schema, defs, &mut Vec::new()),
+        None => schema.clone(),
+    }
+}
+
 /// Build a grammar that composes a Lark wrapper with a JSON Schema
 /// subgrammar referenced as `@json_body`.
 pub(crate) fn build_json_format_grammar(
@@ -51,6 +102,7 @@ fn json_body_schema(tools: &[Tool], args_key: &str, is_array: bool) -> Value {
                 let args_schema = t
                     .function
                     .strict_parameters_schema()
+                    .map(|schema| inline_local_refs(&schema, schema.get("$defs")))
                     .unwrap_or_else(|| json!({"type": "object"}));
                 json!({
                     "type": "object",

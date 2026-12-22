@@ -261,7 +261,7 @@ fn qwen_xml_args_rule(tool_idx: usize, tool: &Tool, rules: &mut Vec<String>) -> 
         let pair = format!("qwen_xml_arg_{tool_idx}_{prop_idx}");
         let opener = lark_string(&format!("<parameter={name}>"));
         let value = if strict {
-            qwen_xml_typed_value(&properties[name])
+            qwen_xml_typed_value(&properties[name], parameters.get("$defs"))
         } else {
             "xml_param_value".to_string()
         };
@@ -293,7 +293,7 @@ fn qwen_xml_args_rule(tool_idx: usize, tool: &Tool, rules: &mut Vec<String>) -> 
 }
 
 // Free text for strings and untyped values, the listed words for a string enum, otherwise JSON matching the schema
-fn qwen_xml_typed_value(schema: &Value) -> String {
+fn qwen_xml_typed_value(schema: &Value, defs: Option<&Value>) -> String {
     if let Some(Value::Array(values)) = schema.get("enum") {
         if !values.is_empty() && values.iter().all(Value::is_string) {
             let words = values
@@ -315,6 +315,7 @@ fn qwen_xml_typed_value(schema: &Value) -> String {
     if free_text {
         "xml_param_value".to_string()
     } else {
+        let schema = crate::tools::grammar::inline_local_refs(schema, defs);
         format!("%json {schema} \"\\n\"?")
     }
 }
