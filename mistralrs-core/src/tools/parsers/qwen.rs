@@ -130,7 +130,7 @@ fn parse_qwen_tool_calls(message: &str) -> Result<Option<String>> {
         }
 
         if inner.starts_with(FUNCTION_OPEN) {
-            match parse_qwen_xml_tool_call(inner) {
+            match parse_qwen_xml_tool_call(inner)? {
                 Some(call) => xml_calls.push(call),
                 None => return Ok(None),
             }
@@ -161,31 +161,47 @@ fn parse_qwen_tool_calls(message: &str) -> Result<Option<String>> {
 }
 
 // One function per block: text quoted inside a value must not be able to open a second call.
-fn parse_qwen_xml_tool_call(inner: &str) -> Option<QwenToolCall> {
-    let (name, rest) = inner.strip_prefix(FUNCTION_OPEN)?.split_once('>')?;
-    let body = rest.trim_end().strip_suffix(FUNCTION_CLOSE)?;
+// A repeated parameter is an error, not plain text: the grammar lets parameters come in any order.
+fn parse_qwen_xml_tool_call(inner: &str) -> Result<Option<QwenToolCall>> {
+    let Some((name, rest)) = inner
+        .strip_prefix(FUNCTION_OPEN)
+        .and_then(|inner| inner.split_once('>'))
+    else {
+        return Ok(None);
+    };
+    let Some(body) = rest.trim_end().strip_suffix(FUNCTION_CLOSE) else {
+        return Ok(None);
+    };
     if name.contains('\n') {
-        return None;
+        return Ok(None);
     }
 
     let mut arguments = Map::new();
     let mut rest = body;
     while let Some(start) = rest.find(PARAMETER_OPEN) {
-        let (key, value_and_rest) = rest[start + PARAMETER_OPEN.len()..].split_once('>')?;
-        let (value, after) = split_parameter_value(value_and_rest)?;
-        if key.contains('\n')
-            || arguments
-                .insert(key.trim().to_string(), qwen_xml_param_value(value))
-                .is_some()
+        let Some((key, value_and_rest)) = rest[start + PARAMETER_OPEN.len()..].split_once('>')
+        else {
+            return Ok(None);
+        };
+        let Some((value, after)) = split_parameter_value(value_and_rest) else {
+            return Ok(None);
+        };
+        if key.contains('\n') {
+            return Ok(None);
+        }
+        let key = key.trim();
+        if arguments
+            .insert(key.to_string(), qwen_xml_param_value(value))
+            .is_some()
         {
-            return None;
+            candle_core::bail!("tool call `{}` repeats parameter `{key}`", name.trim());
         }
         rest = after;
     }
-    Some(QwenToolCall {
+    Ok(Some(QwenToolCall {
         name: name.trim().to_string(),
         arguments: Value::Object(arguments),
-    })
+    }))
 }
 
 // A value ends only at a close tag followed by the next parameter or the end of the function body.
@@ -238,24 +254,11 @@ fn qwen_xml_args_rule(tool_idx: usize, tool: &Tool, rules: &mut Vec<String>) -> 
         return args_rule;
     };
 
-    let required = parameters
-        .get("required")
-        .and_then(|v| v.as_array())
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(|v| v.as_str())
-                .collect::<std::collections::BTreeSet<_>>()
-        })
-        .unwrap_or_default();
     let strict = tool.function.strict == Some(true);
 
-    let mut required_pairs = Vec::new();
-    let mut optional_pairs = Vec::new();
+    let mut pairs = Vec::new();
     let mut property_names = properties.keys().cloned().collect::<Vec<_>>();
-    if !strict {
-        property_names.sort();
-    }
+    property_names.sort();
 
     for (prop_idx, name) in property_names.iter().enumerate() {
         let pair = format!("qwen_xml_arg_{tool_idx}_{prop_idx}");
@@ -268,25 +271,15 @@ fn qwen_xml_args_rule(tool_idx: usize, tool: &Tool, rules: &mut Vec<String>) -> 
         rules.push(format!(
             "{pair}: {opener} \"\\n\"? {value} \"</parameter>\" \"\\n\"?"
         ));
-        if required.contains(name.as_str()) {
-            required_pairs.push(pair);
-        } else if strict {
-            required_pairs.push(format!("{pair}?"));
-        } else {
-            optional_pairs.push(pair);
-        }
+        pairs.push(pair);
     }
 
-    if required_pairs.is_empty() && optional_pairs.is_empty() {
+    if pairs.is_empty() {
         rules.push(format!("{args_rule}:"));
-    } else if strict {
-        // Strict: each parameter at most once, required ones always, in the schema order the template renders
-        rules.push(format!("{args_rule}: {}", required_pairs.join(" ")));
     } else {
-        // Qwen does not always emit parameters in schema order, so accept any order (llama.cpp permutes too)
-        let mut parts = required_pairs;
-        parts.extend(optional_pairs);
-        rules.push(format!("{args_rule}: ({})*", parts.join(" | ")));
+        // Qwen does not always emit parameters in schema order, so accept any order (llama.cpp permutes too);
+        // the parser rejects a repeat and the caller's schema check a missing required parameter
+        rules.push(format!("{args_rule}: ({})*", pairs.join(" | ")));
     }
 
     args_rule
@@ -379,6 +372,15 @@ mod tests {
         tokens.push(b"\xff</tool_call>".to_vec());
         let vocab_size = u32::try_from(tokens.len()).expect("test vocabulary fits in u32");
         toktrie::TokTrie::from(&toktrie::TokRxInfo::new(vocab_size, eos), &tokens)
+    }
+
+    #[test]
+    fn a_repeated_qwen_xml_parameter_is_an_error() {
+        let error = parse_qwen_tool_calls(
+            "<tool_call>\n<function=approve>\n<parameter=id>\n3\n</parameter>\n<parameter=id>\n4\n</parameter>\n</function>\n</tool_call>",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("repeats parameter `id`"), "{error}");
     }
 
     #[test]
@@ -607,7 +609,7 @@ print(1 < 2)
     }
 
     #[test]
-    fn strict_qwen_xml_grammar_requires_each_parameter_once_with_a_typed_value() {
+    fn strict_qwen_xml_grammar_takes_parameters_in_any_order_with_typed_values() {
         let parameters: HashMap<String, Value> = serde_json::from_value(json!({
             "type": "object",
             "properties": {
@@ -650,14 +652,10 @@ print(1 < 2)
         let save = "<parameter=save>\n{\"attribute\": \"dex\"}\n</parameter>\n";
 
         assert!(accepts(&format!("{id}{seconds}")));
+        assert!(accepts(&format!("{seconds}{id}")), "parameters out of schema order");
         assert!(accepts(&format!(
-            "{id}{save}{seconds}<parameter=speed>\nFast\n</parameter>\n"
+            "<parameter=speed>\nFast\n</parameter>\n{seconds}{save}{id}"
         )));
-        assert!(!accepts(id), "a required parameter is missing");
-        assert!(
-            !accepts(&format!("{id}{id}{seconds}")),
-            "a parameter repeats"
-        );
         assert!(!accepts(&format!(
             "{id}<parameter=save>\ndex\n</parameter>\n{seconds}"
         )));
