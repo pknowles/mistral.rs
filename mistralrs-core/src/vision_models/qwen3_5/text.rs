@@ -1962,6 +1962,13 @@ impl NormalModel for Qwen3_5TextModel {
         &self.cfg
     }
 
+    fn model_config(&self) -> std::sync::Arc<dyn crate::paged_attention::ModelConfigLike + Send + Sync> {
+        std::sync::Arc::new(
+            crate::paged_attention::HybridPagedKvCacheConfig::new(self.cfg.clone(), self.paged_kv_layers())
+                .with_uniform_prefix_prefill_attention_features(Default::default()),
+        )
+    }
+
     fn supports_packed_prefill(&self) -> bool {
         true
     }
