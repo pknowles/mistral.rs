@@ -240,7 +240,7 @@ pub use gguf_xlora_model::GgufXLoraModelBuilder;
 pub use lora_model::LoraModelBuilder;
 pub use messages::{
     EmbeddingRequest, EmbeddingRequestBuilder, EmbeddingRequestInput, InputFile,
-    MultimodalMessages, RequestBuilder, RequestLike, TextMessageRole, TextMessages,
+    MultimodalMessages, RequestBuilder, RequestLike, TextMessageRole, TextMessages, ToolGroup,
 };
 pub use mistralrs_core::{
     AdapterGenerationId, AdapterSelection, LoraAdapterError, LoraAdapterInfo,

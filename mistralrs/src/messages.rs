@@ -562,6 +562,13 @@ impl RequestLike for MultimodalMessages {
     }
 }
 
+/// Tools shown under one heading.
+#[derive(Clone, Debug)]
+pub struct ToolGroup {
+    pub heading: String,
+    pub tools: Vec<Tool>,
+}
+
 #[derive(Clone)]
 /// A way to add messages with finer control given.
 ///
@@ -1023,6 +1030,28 @@ impl RequestBuilder {
     /// The default tool choice is auto.
     pub fn set_tools(mut self, tools: Vec<Tool>) -> Self {
         self.tools = tools;
+        self
+    }
+
+    /// Show the chat template tools the model cannot call right now, in groups that each have a heading.
+    /// They are not part of the tool list; the template reads them as `unavailable_tools` on the first
+    /// message, so call this after adding messages.
+    pub fn set_unavailable_tools(mut self, groups: Vec<ToolGroup>) -> Self {
+        if let Some(first) = self.messages.first_mut() {
+            let groups = groups
+                .into_iter()
+                .map(|group| {
+                    IndexMap::from([
+                        ("heading".to_string(), Value::String(group.heading)),
+                        (
+                            "tools".to_string(),
+                            serde_json::to_value(&group.tools).expect("tools serialize"),
+                        ),
+                    ])
+                })
+                .collect();
+            first.insert("unavailable_tools".to_string(), Either::Right(groups));
+        }
         self
     }
 
